@@ -92,6 +92,8 @@ def follow_up(req: FollowUpRequest) -> Response:
         text += "\n\n" + recent_moves(report.prices)[0]
     if not text:
         raise BadRequestError("That report isn't ready yet.")
+    if report.about:
+        text += f"\n\nAbout {report.about.name}: {report.about.summary}"
     chat = reports.get_chat(key)
     answer = anthropic_client.answer_follow_up(report.ticker, req.level, text, chat.turns, req.question)
     reports.put_chat(key, Chat(turns=[*chat.turns, Turn(question=req.question, answer=answer)]))

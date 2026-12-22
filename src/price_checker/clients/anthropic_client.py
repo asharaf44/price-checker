@@ -196,8 +196,9 @@ class AnthropicClient:
             output_config={"effort": "low"},
             system=(
                 f"You answer a follow-up question about a stock-move explanation, for {AUDIENCE[level]}. "
-                "Base your answer on the explanation and price table provided; you can't search the web, so if "
-                "they don't cover the question, say so plainly instead of guessing, and don't invent numbers or news. "
+                "Base your answer on the explanation, price table and company description provided; you can't search "
+                "the web, so if they don't cover the question, say so plainly instead of guessing, and don't "
+                "invent numbers or news. "
                 "Reply in one short paragraph of at most 3 sentences, friendly markdown, and briefly define any "
                 "jargon. Never tell anyone to buy or sell, and don't add a not-financial-advice disclaimer."
             ),

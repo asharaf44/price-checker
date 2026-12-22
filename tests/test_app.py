@@ -180,6 +180,33 @@ def test_follow_up_answers_from_report(monkeypatch):
     )
 
 
+def test_follow_up_knows_what_the_company_is(monkeypatch):
+    reports, client = MagicMock(), MagicMock()
+    reports.get.return_value = Report(
+        status="COMPLETED", ticker="FIG", createdAt=1, report="It went up.", about=ABOUT
+    )
+    reports.get_chat.return_value = Chat()
+    client.answer_follow_up.return_value = "They make design software."
+    monkeypatch.setattr(app_module, "reports", reports)
+    monkeypatch.setattr(app_module, "anthropic_client", client)
+
+    body = json.dumps({"path": "/reports/FIG__abc123.json", "question": "What do they do?"})
+    response = app.resolve(_event(body=body), None)
+
+    assert response["statusCode"] == 200
+    text = client.answer_follow_up.call_args.args[2]
+    assert text == "It went up.\n\nAbout Figma, Inc.: Makes design software."
+
+
+def test_follow_up_waits_for_the_report_even_with_a_description(monkeypatch):
+    reports = MagicMock()
+    reports.get.return_value = Report(status="PENDING", ticker="FIG", createdAt=1, about=ABOUT)
+    monkeypatch.setattr(app_module, "reports", reports)
+
+    body = json.dumps({"path": "/reports/FIG__abc123.json", "question": "What do they do?"})
+    assert app.resolve(_event(body=body), None)["statusCode"] == 400
+
+
 def test_follow_up_rejects_non_report_path():
     body = json.dumps({"path": "/index.html", "question": "Why?"})
     response = app.resolve(_event(body=body), None)
