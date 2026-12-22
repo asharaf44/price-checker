@@ -1,4 +1,5 @@
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -7,7 +8,7 @@ import pytest
 from price_checker import app as app_module
 from price_checker.app import app, worker_handler
 from price_checker.clients.anthropic_client import _system
-from price_checker.models import Chat, Explanation, Level, Quote, Report, Turn
+from price_checker.models import About, Chat, Explanation, Level, Quote, Report, Turn
 
 
 def _event(method="POST", path="/api", body=None):
@@ -43,7 +44,14 @@ def test_research_is_written_for_pros():
     assert "for an experienced investor." in _system()
 
 
-def test_worker_records_search_progress(monkeypatch):
+ABOUT = About(name="Figma, Inc.", summary="Makes design software.", sources=[])
+JOB = {"ticker": "DDOG", "key": "reports/DDOG__abc.json", "force": True}
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    """The worker with Claude, Yahoo and S3 faked; `puts` records each version of the report's file."""
+
     def generate_report(ticker, prior, on_search, prices):
         on_search("DDOG earnings")
         on_search("DDOG earnings")
@@ -52,19 +60,81 @@ def test_worker_records_search_progress(monkeypatch):
         )
 
     puts = []
-    monkeypatch.setattr(app_module.anthropic_client, "generate_report", generate_report)
-    monkeypatch.setattr(app_module.anthropic_client, "simplify", lambda explanation, level: explanation)
+    claude, reports = app_module.anthropic_client, app_module.reports
+    monkeypatch.setattr(claude, "generate_report", generate_report)
+    monkeypatch.setattr(claude, "simplify", lambda explanation, level: explanation)
+    monkeypatch.setattr(claude, "describe", MagicMock(return_value=None))
     monkeypatch.setattr(app_module, "fetch_prices", lambda ticker: [])
-    monkeypatch.setattr(app_module.reports, "put", lambda key, report: puts.append(report.model_copy(deep=True)))
+    monkeypatch.setattr(reports, "put", lambda key, report: puts.append(report.model_copy(deep=True)))
+    monkeypatch.setattr(reports, "get_about", MagicMock(return_value=None))
+    monkeypatch.setattr(reports, "put_about", MagicMock())
+    return SimpleNamespace(puts=puts, claude=claude, reports=reports)
 
-    worker_handler({"ticker": "DDOG", "key": "reports/DDOG__abc.json", "force": True})
 
-    assert [(r.status, r.progress) for r in puts] == [
+def test_worker_records_search_progress(worker):
+    worker_handler(JOB)
+
+    assert [(r.status, r.progress) for r in worker.puts] == [
         ("PENDING", ["Searching: DDOG earnings"]),
         ("PENDING", ["Searching: DDOG earnings", "Writing the Beginner and Kid versions"]),
         ("COMPLETED", []),
     ]
-    assert list(puts[-1].versions) == [Level.BEGINNER, Level.KID]
+    assert list(worker.puts[-1].versions) == [Level.BEGINNER, Level.KID]
+
+
+def test_worker_adds_about(worker):
+    worker.claude.describe.return_value = ABOUT
+    worker_handler(JOB)
+    assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", ABOUT)
+    worker.reports.put_about.assert_called_once_with("DDOG", ABOUT)
+
+
+def test_worker_reuses_cached_about(worker):
+    worker.reports.get_about.return_value = ABOUT
+    worker_handler(JOB)
+    assert worker.puts[-1].about == ABOUT
+    worker.claude.describe.assert_not_called()
+
+
+def test_about_failure_does_not_fail_the_report(worker):
+    worker.claude.describe.side_effect = RuntimeError("overloaded")
+    worker_handler(JOB)
+    assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", None)
+
+
+def test_cache_failure_keeps_about(worker):
+    worker.claude.describe.return_value = ABOUT
+    worker.reports.put_about.side_effect = RuntimeError("S3 down")
+    worker_handler(JOB)
+    assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", ABOUT)
+
+
+def test_failed_report_keeps_about(worker, monkeypatch):
+    worker.claude.describe.return_value = ABOUT
+    monkeypatch.setattr(worker.claude, "generate_report", MagicMock(side_effect=RuntimeError("no news")))
+    worker_handler(JOB)
+    last = worker.puts[-1]
+    assert (last.status, last.error, last.about) == ("FAILED", "no news", ABOUT)
+
+
+def test_worker_does_not_wait_forever_for_about(worker, monkeypatch):
+    release, saved = threading.Event(), threading.Event()
+
+    def stuck(ticker):
+        release.wait(5)
+        return ABOUT
+
+    monkeypatch.setattr(app_module, "ABOUT_WAIT_SECONDS", 0.05)
+    worker.claude.describe.side_effect = stuck
+    worker.reports.put_about.side_effect = lambda *args: saved.set()
+
+    worker_handler(JOB)
+    assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", None)
+
+    writes = len(worker.puts)
+    release.set()
+    assert saved.wait(5)  # the late description is still cached for next time
+    assert len(worker.puts) == writes
 
 
 @pytest.mark.parametrize("known", [True, False])

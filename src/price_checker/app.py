@@ -1,5 +1,5 @@
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import boto3
 from aws_lambda_powertools import Logger, Tracer
@@ -26,10 +26,14 @@ from price_checker.models import (
     Turn,
     WorkerEvent,
 )
+from price_checker.run_writer import RunWriter
 
 logger = Logger()
 tracer = Tracer()
 app = LambdaFunctionUrlResolver()
+
+# How long a finished report waits for its description.
+ABOUT_WAIT_SECONDS = 10
 
 lambda_client = boto3.client("lambda")
 anthropic_client = AnthropicClient()
@@ -111,38 +115,50 @@ def handler(event: dict, context: LambdaContext):
     return worker_handler(event)
 
 
+def add_about(ticker: str, run: RunWriter) -> None:
+    # Best-effort: a report without a description is still useful.
+    try:
+        about = reports.get_about(ticker)
+        if about:
+            run.set_about(about)
+            return
+        about = anthropic_client.describe(ticker)
+        if about:
+            run.set_about(about)
+            reports.put_about(ticker, about)
+    except Exception:
+        logger.exception("about failed", extra={"ticker": ticker})
+
+
 def worker_handler(event: dict) -> None:
     job = WorkerEvent.model_validate(event)
+    run = RunWriter(reports, job.key, job.ticker)
+    # Not a `with` block, which would wait for a stuck description however long it took.
+    background = ThreadPoolExecutor(max_workers=1)
+    about = background.submit(add_about, job.ticker, run)
     try:
         prior = None if job.force else reports.latest_completed(job.ticker)
-        progress: list[str] = []
-
-        def add_step(step: str) -> None:
-            if step in progress:
-                return
-            progress.append(step)
-            pending = Report(status="PENDING", ticker=job.ticker, createdAt=int(time.time()), progress=progress)
-            reports.put(job.key, pending)
-
         prices = fetch_prices(job.ticker)
-        explanation = anthropic_client.generate_report(job.ticker, prior, lambda q: add_step(f"Searching: {q}"), prices)
+        explanation = anthropic_client.generate_report(
+            job.ticker, prior, lambda q: run.add_step(f"Searching: {q}"), prices
+        )
         # Research once at the pro level, then rewrite it simpler in parallel; the facts stay the same.
-        add_step("Writing the Beginner and Kid versions")
+        run.add_step("Writing the Beginner and Kid versions")
         simpler = [Level.BEGINNER, Level.KID]
         with ThreadPoolExecutor() as pool:
             versions = dict(zip(simpler, pool.map(lambda lvl: anthropic_client.simplify(explanation, lvl), simpler)))
-        reports.put(
-            job.key,
-            Report(
-                status="COMPLETED",
-                ticker=job.ticker,
-                createdAt=int(time.time()),
-                explanation=explanation,
-                versions=versions,
-                prices=prices,
-                changesSince=prior[1] if prior else None,
-            ),
+        report = Report(
+            status="COMPLETED",
+            ticker=job.ticker,
+            createdAt=int(time.time()),
+            explanation=explanation,
+            versions=versions,
+            prices=prices,
+            changesSince=prior[1] if prior else None,
         )
     except Exception as e:
         logger.exception("report generation failed")
-        reports.put(job.key, Report(status="FAILED", ticker=job.ticker, createdAt=int(time.time()), error=str(e)))
+        report = Report(status="FAILED", ticker=job.ticker, createdAt=int(time.time()), error=str(e))
+    wait([about], timeout=ABOUT_WAIT_SECONDS)
+    background.shutdown(wait=False)
+    run.finish(report)
