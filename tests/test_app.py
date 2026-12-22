@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -45,7 +46,8 @@ def test_research_is_written_for_pros():
 
 
 ABOUT = About(name="Figma, Inc.", summary="Makes design software.", sources=[])
-JOB = {"ticker": "DDOG", "key": "reports/DDOG__abc.json", "force": True}
+JOB = {"ticker": "DDOG", "key": "reports/DDOG__abc.json", "force": False}
+CONTEXT = SimpleNamespace(get_remaining_time_in_millis=lambda: 300_000)
 
 
 @pytest.fixture
@@ -66,13 +68,14 @@ def worker(monkeypatch):
     monkeypatch.setattr(claude, "describe", MagicMock(return_value=None))
     monkeypatch.setattr(app_module, "fetch_prices", lambda ticker: [])
     monkeypatch.setattr(reports, "put", lambda key, report: puts.append(report.model_copy(deep=True)))
+    monkeypatch.setattr(reports, "latest_completed", lambda ticker: None)
     monkeypatch.setattr(reports, "get_about", MagicMock(return_value=None))
     monkeypatch.setattr(reports, "put_about", MagicMock())
     return SimpleNamespace(puts=puts, claude=claude, reports=reports)
 
 
 def test_worker_records_search_progress(worker):
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
 
     assert [(r.status, r.progress) for r in worker.puts] == [
         ("PENDING", ["Searching: DDOG earnings"]),
@@ -84,35 +87,43 @@ def test_worker_records_search_progress(worker):
 
 def test_worker_adds_about(worker):
     worker.claude.describe.return_value = ABOUT
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", ABOUT)
     worker.reports.put_about.assert_called_once_with("DDOG", ABOUT)
 
 
 def test_worker_reuses_cached_about(worker):
     worker.reports.get_about.return_value = ABOUT
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     assert worker.puts[-1].about == ABOUT
     worker.claude.describe.assert_not_called()
 
 
+def test_regenerate_replaces_the_cached_about(worker):
+    worker.reports.get_about.return_value = About(name="Wrong Co", summary="Wrong.", sources=[])
+    worker.claude.describe.return_value = ABOUT
+    worker_handler({**JOB, "force": True}, CONTEXT)
+    assert worker.puts[-1].about == ABOUT
+    worker.reports.put_about.assert_called_once_with("DDOG", ABOUT)
+
+
 def test_about_failure_does_not_fail_the_report(worker):
     worker.claude.describe.side_effect = RuntimeError("overloaded")
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", None)
 
 
 def test_cache_failure_keeps_about(worker):
     worker.claude.describe.return_value = ABOUT
     worker.reports.put_about.side_effect = RuntimeError("S3 down")
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", ABOUT)
 
 
 def test_failed_report_keeps_about(worker, monkeypatch):
     worker.claude.describe.return_value = ABOUT
     monkeypatch.setattr(worker.claude, "generate_report", MagicMock(side_effect=RuntimeError("no news")))
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     last = worker.puts[-1]
     assert (last.status, last.error, last.about) == ("FAILED", "no news", ABOUT)
 
@@ -128,13 +139,24 @@ def test_worker_does_not_wait_forever_for_about(worker, monkeypatch):
     worker.claude.describe.side_effect = stuck
     worker.reports.put_about.side_effect = lambda *args: saved.set()
 
-    worker_handler(JOB)
+    worker_handler(JOB, CONTEXT)
     assert (worker.puts[-1].status, worker.puts[-1].about) == ("COMPLETED", None)
 
     writes = len(worker.puts)
     release.set()
     assert saved.wait(5)  # the late description is still cached for next time
     assert len(worker.puts) == writes
+
+
+def test_worker_saves_the_report_before_lambda_runs_out_of_time(worker):
+    release = threading.Event()
+    worker.claude.describe.side_effect = lambda ticker: release.wait(3) and None
+    started = time.monotonic()
+    worker_handler(JOB, SimpleNamespace(get_remaining_time_in_millis=lambda: 4_000))
+    elapsed = time.monotonic() - started
+    release.set()
+    assert worker.puts[-1].status == "COMPLETED"
+    assert elapsed < 2
 
 
 @pytest.mark.parametrize("known", [True, False])

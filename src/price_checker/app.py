@@ -114,13 +114,14 @@ def history() -> dict:
 def handler(event: dict, context: LambdaContext):
     if event.get("requestContext", {}).get("http"):
         return app.resolve(event, context)
-    return worker_handler(event)
+    return worker_handler(event, context)
 
 
-def add_about(ticker: str, run: RunWriter) -> None:
+def add_about(ticker: str, run: RunWriter, force: bool) -> None:
     # Best-effort: a report without a description is still useful.
     try:
-        about = reports.get_about(ticker)
+        # Re-generate starts from scratch, which is also how to replace a wrong description.
+        about = None if force else reports.get_about(ticker)
         if about:
             run.set_about(about)
             return
@@ -132,12 +133,12 @@ def add_about(ticker: str, run: RunWriter) -> None:
         logger.exception("about failed", extra={"ticker": ticker})
 
 
-def worker_handler(event: dict) -> None:
+def worker_handler(event: dict, context: LambdaContext) -> None:
     job = WorkerEvent.model_validate(event)
     run = RunWriter(reports, job.key, job.ticker)
     # Not a `with` block, which would wait for a stuck description however long it took.
     background = ThreadPoolExecutor(max_workers=1)
-    about = background.submit(add_about, job.ticker, run)
+    about = background.submit(add_about, job.ticker, run, job.force)
     try:
         prior = None if job.force else reports.latest_completed(job.ticker)
         prices = fetch_prices(job.ticker)
@@ -161,6 +162,8 @@ def worker_handler(event: dict) -> None:
     except Exception as e:
         logger.exception("report generation failed")
         report = Report(status="FAILED", ticker=job.ticker, createdAt=int(time.time()), error=str(e))
-    wait([about], timeout=ABOUT_WAIT_SECONDS)
+    # Keep a few seconds back to save the report before Lambda stops us.
+    seconds_left = context.get_remaining_time_in_millis() / 1000 - 5
+    wait([about], timeout=max(0, min(ABOUT_WAIT_SECONDS, seconds_left)))
     background.shutdown(wait=False)
     run.finish(report)

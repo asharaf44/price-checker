@@ -97,3 +97,11 @@ def test_search_symbols_failure_returns_empty(failure):
 def test_search_symbols_skips_entries_without_a_symbol():
     matches, _ = _search([{"name": "Private Co"}, {"symbol": "FIG", "longname": "Figma, Inc.", "quoteType": "EQUITY"}])
     assert [m.symbol for m in matches] == ["FIG"]
+
+
+@pytest.mark.parametrize(
+    "query, sent", [("BRK.B", "q=BRK-B&"), ("brk.b", "q=brk-b&"), ("Yum. Brands", "q=Yum.+Brands&")]
+)
+def test_search_symbols_spells_share_classes_like_yahoo(query, sent):
+    _, urlopen = _search([], query=query)
+    assert sent in urlopen.call_args.args[0].full_url

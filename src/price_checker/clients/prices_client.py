@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -24,7 +25,9 @@ def _chart(ticker: str, period: str) -> dict:
 def search_symbols(query: str) -> list[SymbolMatch]:
     # Best-effort: without matches, Claude resolves the ticker from memory.
     try:
-        url = SEARCH_URL.format(urllib.parse.quote_plus(query))
+        # Yahoo's search only knows share classes with a dash (BRK-B).
+        text = query.replace(".", "-") if re.fullmatch(r"[A-Za-z]{1,5}\.[A-Za-z]", query) else query
+        url = SEARCH_URL.format(urllib.parse.quote_plus(text))
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=3) as res:
             quotes = json.load(res)["quotes"]
