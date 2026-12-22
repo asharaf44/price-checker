@@ -69,19 +69,24 @@ def test_worker_records_search_progress(monkeypatch):
 
 @pytest.mark.parametrize("known", [True, False])
 def test_known_ticker_skips_resolve(monkeypatch, known):
-    reports, anthropic = MagicMock(), MagicMock()
+    reports, anthropic, search = MagicMock(), MagicMock(), MagicMock(return_value=["match"])
     reports.exists.return_value = known
     reports.key_for.return_value = "reports/DDOG__abc.json"
     anthropic.resolve_ticker.return_value = "DDOG"
     monkeypatch.setattr(app_module, "reports", reports)
     monkeypatch.setattr(app_module, "anthropic_client", anthropic)
     monkeypatch.setattr(app_module, "lambda_client", MagicMock())
+    monkeypatch.setattr(app_module, "search_symbols", search)
 
     response = app.resolve(_event(body='{"ticker": "ddog"}'), SimpleNamespace(invoked_function_arn="arn"))
 
     assert response["statusCode"] == 202
     reports.exists.assert_called_once_with("DDOG")
-    assert anthropic.resolve_ticker.called is not known
+    if known:
+        search.assert_not_called()
+        anthropic.resolve_ticker.assert_not_called()
+    else:
+        anthropic.resolve_ticker.assert_called_once_with("ddog", ["match"])
 
 
 def test_follow_up_answers_from_report(monkeypatch):

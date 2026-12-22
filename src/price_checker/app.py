@@ -9,7 +9,7 @@ from aws_lambda_powertools.utilities.typing import LambdaContext
 from pydantic import TypeAdapter, ValidationError
 
 from price_checker.clients.anthropic_client import AnthropicClient
-from price_checker.clients.prices_client import fetch_prices, fetch_quote, recent_moves
+from price_checker.clients.prices_client import fetch_prices, fetch_quote, recent_moves, search_symbols
 from price_checker.clients.reports_client import ReportsClient
 from price_checker.models import (
     Chat,
@@ -59,7 +59,10 @@ def submit() -> Response:
 
     # A ticker we've already reported on was resolved before, so skip the Opus lookup.
     query = req.ticker.upper()
-    ticker = query if reports.exists(query) else anthropic_client.resolve_ticker(req.ticker)
+    if reports.exists(query):
+        ticker = query
+    else:
+        ticker = anthropic_client.resolve_ticker(req.ticker, search_symbols(req.ticker))
     if not ticker:
         raise BadRequestError(f"Couldn't find a stock ticker for '{req.ticker}'.")
 

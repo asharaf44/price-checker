@@ -1,14 +1,16 @@
 import json
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 from aws_lambda_powertools import Logger
 
-from price_checker.models import INDEXES, Price, Quote
+from price_checker.models import INDEXES, Price, Quote, SymbolMatch
 
 logger = Logger(child=True)
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?range={}&interval=1d"
+SEARCH_URL = "https://query1.finance.yahoo.com/v1/finance/search?q={}&quotesCount=8&newsCount=0"
 
 
 def _chart(ticker: str, period: str) -> dict:
@@ -17,6 +19,31 @@ def _chart(ticker: str, period: str) -> dict:
     req = urllib.request.Request(URL.format(symbol, period), headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as res:
         return json.load(res)["chart"]["result"][0]
+
+
+def search_symbols(query: str) -> list[SymbolMatch]:
+    # Best-effort: without matches, Claude resolves the ticker from memory.
+    try:
+        url = SEARCH_URL.format(urllib.parse.quote_plus(query))
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=3) as res:
+            quotes = json.load(res)["quotes"]
+        return [match for quote in quotes if (match := _to_match(quote))]
+    except Exception:
+        logger.exception("symbol search failed", extra={"query": query})
+        return []
+
+
+def _to_match(quote: dict) -> SymbolMatch | None:
+    symbol, name, kind = quote.get("symbol"), quote.get("longname") or quote.get("shortname"), quote.get("quoteType")
+    # Yahoo marks foreign listings with a dot (DDOG.TO), which we can't price.
+    if not symbol or not name or kind not in ("EQUITY", "ETF", "INDEX") or "." in symbol:
+        return None
+    if symbol.startswith("^"):
+        symbol = symbol[1:]
+        if symbol not in INDEXES:
+            return None
+    return SymbolMatch(symbol=symbol.replace("-", "."), name=name, type=kind)
 
 
 def fetch_quote(ticker: str) -> Quote:

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from price_checker.clients.anthropic_client import AnthropicClient
-from price_checker.models import Explanation, Level, Price, Turn
+from price_checker.models import Explanation, Level, Price, SymbolMatch, Turn
 
 EXPLANATION = {
     "direction": "down",
@@ -111,3 +111,18 @@ def test_simplify_rewrites_wording_but_keeps_the_move_and_sources():
     assert simple.summary == "Shares went down."
     assert (simple.direction, simple.pctMove, simple.sources) == ("down", -4.2, EXPLANATION["sources"])
     assert "a curious 10-year-old" in client._client.messages.create.call_args.kwargs["system"]
+
+
+def test_resolve_ticker_offers_yahoo_matches():
+    client = AnthropicClient()
+    client._client = MagicMock()
+    client._client.messages.create.return_value = _response(
+        "end_turn", [SimpleNamespace(type="text", text='{"symbol": "FIG"}')]
+    )
+    matches = [SymbolMatch(symbol="FIG", name="Figma, Inc.", type="EQUITY")]
+
+    assert client.resolve_ticker("figma", matches) == "FIG"
+
+    user = client._client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert user.startswith("figma")
+    assert "FIG: Figma, Inc. (EQUITY)" in user

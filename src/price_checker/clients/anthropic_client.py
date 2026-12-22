@@ -9,7 +9,7 @@ from aws_lambda_powertools import Logger
 
 from price_checker.clients.prices_client import recent_moves
 from price_checker.config import settings
-from price_checker.models import INDEXES, Explanation, Level, Price, Turn
+from price_checker.models import INDEXES, Explanation, Level, Price, SymbolMatch, Turn
 
 logger = Logger(child=True)
 
@@ -77,8 +77,12 @@ class AnthropicClient:
             self._client = anthropic.Anthropic(api_key=param["Parameter"]["Value"])
         return self._client
 
-    def resolve_ticker(self, query: str) -> str | None:
+    def resolve_ticker(self, query: str, matches: list[SymbolMatch] = []) -> str | None:
         # No-search lookup: map a ticker / company name / index / typo to one US ticker symbol.
+        # Yahoo's matches cover companies listed after the model's training data.
+        content = query
+        if matches:
+            content += "\n\nYahoo Finance matches:\n" + "\n".join(f"{m.symbol}: {m.name} ({m.type})" for m in matches)
         # Thinking counts toward max_tokens, so leave headroom even at low effort.
         msg = self.client.messages.create(
             model=MODEL,
@@ -101,10 +105,13 @@ class AnthropicClient:
                 "misspelling, or a market index / exchange. For an index or exchange, use one of these index "
                 f"symbols: {', '.join(f'{s} ({n})' for s, n in INDEXES.items())}; a bare 'Nasdaq' means the "
                 "Composite. Use an ETF such as QQQ, SPY, or DIA only when the input names the ETF. For a "
-                "company with several share classes, use the most traded one (e.g. BRK.B). Give the uppercase "
+                "company with several share classes, use the most traded one (e.g. BRK.B). The message may list "
+                "current Yahoo Finance matches. They can include companies listed after your training data, so "
+                "trust them over your memory about what exists, and pick the one the user most likely means. If "
+                "none fits, for example because the input is misspelled, use your own knowledge. Give the uppercase "
                 "symbol, or null if nothing listed in the US matches (e.g. a cryptocurrency)."
             ),
-            messages=[{"role": "user", "content": query}],
+            messages=[{"role": "user", "content": content}],
         )
         text = "".join(b.text for b in msg.content if b.type == "text")
         symbol = (json.loads(text)["symbol"] or "").strip().upper() if text else ""

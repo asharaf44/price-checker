@@ -2,7 +2,9 @@ import io
 import json
 from unittest.mock import patch
 
-from price_checker.clients.prices_client import fetch_prices, fetch_quote
+import pytest
+
+from price_checker.clients.prices_client import fetch_prices, fetch_quote, search_symbols
 
 CHART = {
     "chart": {
@@ -46,3 +48,52 @@ def test_fetch_quote_reads_price_and_previous_close():
         quote = fetch_quote("IXIC")
     assert (quote.price, quote.previousClose, quote.index) == (27366.17, 27193.34, True)
     assert "/chart/%5EIXIC?range=1d" in urlopen.call_args.args[0].full_url
+
+
+def _search(quotes, query="figma"):
+    body = io.BytesIO(json.dumps({"quotes": quotes}).encode())
+    with patch("urllib.request.urlopen", return_value=body) as urlopen:
+        return search_symbols(query), urlopen
+
+
+def test_search_symbols_maps_yahoo_symbols_to_ours():
+    matches, _ = _search(
+        [
+            {"symbol": "BRK-B", "longname": "Berkshire Hathaway Inc.", "quoteType": "EQUITY"},
+            {"symbol": "^GSPC", "shortname": "S&P 500", "quoteType": "INDEX"},
+        ]
+    )
+    assert [(m.symbol, m.name, m.type) for m in matches] == [
+        ("BRK.B", "Berkshire Hathaway Inc.", "EQUITY"),
+        ("GSPC", "S&P 500", "INDEX"),
+    ]
+
+
+def test_search_symbols_drops_what_we_cannot_price():
+    matches, _ = _search(
+        [
+            {"symbol": "DDOG.TO", "longname": "Datadog, Inc.", "quoteType": "ETF"},  # foreign listing
+            {"symbol": "DDOG261224C00255000", "shortname": "DDOG call", "quoteType": "OPTION"},
+            {"symbol": "ES=F", "shortname": "E-Mini S&P 500", "quoteType": "FUTURE"},
+            {"symbol": "^SPX", "shortname": "S&P 500 INDEX", "quoteType": "INDEX"},  # not in INDEXES
+            {"symbol": "NONAME", "quoteType": "EQUITY"},
+        ]
+    )
+    assert matches == []
+
+
+def test_search_symbols_encodes_the_query():
+    _, urlopen = _search([], query="S&P 500")
+    assert "q=S%26P+500&" in urlopen.call_args.args[0].full_url
+    assert urlopen.call_args.kwargs["timeout"] == 3
+
+
+@pytest.mark.parametrize("failure", [OSError("down"), io.BytesIO(b"<html>"), io.BytesIO(b"{}")])
+def test_search_symbols_failure_returns_empty(failure):
+    with patch("urllib.request.urlopen", side_effect=[failure]):
+        assert search_symbols("figma") == []
+
+
+def test_search_symbols_skips_entries_without_a_symbol():
+    matches, _ = _search([{"name": "Private Co"}, {"symbol": "FIG", "longname": "Figma, Inc.", "quoteType": "EQUITY"}])
+    assert [m.symbol for m in matches] == ["FIG"]

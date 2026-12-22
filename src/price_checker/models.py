@@ -53,6 +53,12 @@ class Price(BaseModel):
     close: float
 
 
+class SymbolMatch(BaseModel):
+    symbol: str
+    name: str
+    type: str
+
+
 class Report(BaseModel):
     status: str
     ticker: Ticker
