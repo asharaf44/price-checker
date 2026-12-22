@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 import anthropic
 import boto3
 from aws_lambda_powertools import Logger
+from pydantic import BaseModel, Field
 
 from price_checker.clients.prices_client import recent_moves
 from price_checker.config import settings
-from price_checker.models import INDEXES, Explanation, Level, Price, SymbolMatch, Turn
+from price_checker.models import INDEXES, About, Explanation, Level, Price, SymbolMatch, Turn
 
 logger = Logger(child=True)
 
@@ -47,6 +48,20 @@ SUBMIT_TOOL = {
 }
 # Required for the model only; stored reports from before tickers existed still load with the default.
 SUBMIT_TOOL["input_schema"]["$defs"]["Reason"]["required"].append("tickers")
+
+
+class _AboutDraft(BaseModel):
+    name: str | None = Field(description="Full name, e.g. 'Datadog, Inc.', or null if you can't identify it")
+    summary: str | None = Field(description="2-3 plain-English sentences, or null if you can't identify it")
+    sources: list[str] = Field(description="URLs copied exactly from your web_search results")
+
+
+ABOUT_TOOL = {
+    "name": "submit_about",
+    "description": "Submit your description. Call it exactly once, after searching.",
+    "strict": True,
+    "input_schema": anthropic.transform_schema(_AboutDraft),
+}
 
 
 def _system() -> str:
@@ -128,6 +143,44 @@ class AnthropicClient:
             },
         )
         return resolved
+
+    def describe(self, ticker: str) -> About | None:
+        # Searches the web because people look up names they just heard, which may be newer than the model.
+        what = f"the {INDEXES[ticker]} index ({ticker})" if ticker in INDEXES else ticker
+        messages: list[dict] = [{"role": "user", "content": f"What is {what}?"}]
+        in_tok = out_tok = 0
+        for _ in range(3):
+            msg = self.client.messages.create(
+                model=MODEL,
+                max_tokens=4000,
+                output_config={"effort": "low"},
+                system=(
+                    "You say what a stock, fund or market index is, for someone who just heard its name and has "
+                    "never looked it up. The input is a US ticker symbol or an index: search the web to confirm "
+                    "what currently uses it. Then call submit_about with its full name and 2-3 plain-English "
+                    "sentences: what the company does and how it makes money, or what the index or fund tracks. "
+                    "Leave out price moves, opinions and recommendations. Copy source URLs exactly from your "
+                    "search results. If you can't identify it with confidence, submit null for the name and "
+                    "summary instead of guessing."
+                ),
+                tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}, ABOUT_TOOL],
+                messages=messages,
+            )
+            in_tok += msg.usage.input_tokens
+            out_tok += msg.usage.output_tokens
+            if msg.stop_reason != "pause_turn":
+                break
+            messages.append({"role": "assistant", "content": msg.content})
+        logger.info(
+            "about generated",
+            extra={"ticker": ticker, "model": MODEL, "input_tokens": in_tok, "output_tokens": out_tok},
+        )
+        submitted = next((b for b in msg.content if b.type == "tool_use"), None)
+        if submitted is None:
+            return None
+        draft = _AboutDraft.model_validate(submitted.input)
+        name, summary = (draft.name or "").strip(), (draft.summary or "").strip()
+        return About(name=name, summary=summary, sources=draft.sources) if name and summary else None
 
     def answer_follow_up(self, ticker: str, level: Level, report: str, turns: list[Turn], question: str) -> str:
         # Grounded in the report only (no web search) so it answers synchronously within CloudFront's 30s timeout.

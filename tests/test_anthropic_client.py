@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from price_checker.clients.anthropic_client import AnthropicClient
-from price_checker.models import Explanation, Level, Price, SymbolMatch, Turn
+from price_checker.models import About, Explanation, Level, Price, SymbolMatch, Turn
 
 EXPLANATION = {
     "direction": "down",
@@ -126,3 +126,47 @@ def test_resolve_ticker_offers_yahoo_matches():
     user = client._client.messages.create.call_args.kwargs["messages"][0]["content"]
     assert user.startswith("figma")
     assert "FIG: Figma, Inc. (EQUITY)" in user
+
+
+ABOUT = {"name": "Figma, Inc.", "summary": "Makes design software.", "sources": ["https://example.com/figma"]}
+
+
+def _describer(*responses):
+    client = AnthropicClient()
+    client._client = MagicMock()
+    client._client.messages.create.side_effect = list(responses)
+    return client
+
+
+def test_describe_resumes_pause_turn_and_reads_submission():
+    paused = [SimpleNamespace(type="server_tool_use")]
+    client = _describer(
+        _response("pause_turn", paused),
+        _response("tool_use", [SimpleNamespace(type="tool_use", input=ABOUT)]),
+    )
+
+    assert client.describe("FIG") == About(**ABOUT)
+
+    calls = client._client.messages.create.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs["tools"][0]["max_uses"] == 2
+    assert "FIG" in calls[0].kwargs["messages"][0]["content"]
+    assert calls[1].kwargs["messages"][1] == {"role": "assistant", "content": paused}
+
+
+def test_describe_names_indexes():
+    client = _describer(_response("tool_use", [SimpleNamespace(type="tool_use", input=ABOUT)]))
+    client.describe("GSPC")
+    assert "S&P 500" in client._client.messages.create.call_args.kwargs["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [SimpleNamespace(type="text", text="no tool call")],
+        [SimpleNamespace(type="tool_use", input={"name": None, "summary": None, "sources": []})],
+        [SimpleNamespace(type="tool_use", input={"name": "X", "summary": " ", "sources": []})],
+    ],
+)
+def test_describe_returns_nothing_when_unidentified(content):
+    assert _describer(_response("end_turn", content)).describe("ZZZZ") is None

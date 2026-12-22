@@ -1,14 +1,17 @@
 import json
 import re
+import time
 import uuid
 
 import boto3
+from pydantic import ValidationError
 
 from price_checker.config import settings
-from price_checker.models import Chat, HistoryItem, Report
+from price_checker.models import About, CachedAbout, Chat, HistoryItem, Report
 
 PREFIX = "reports/"
 PINS_KEY = "watchlist.json"  # outside reports/, so the 90-day lifecycle rule doesn't expire it
+ABOUT_MAX_AGE = 30 * 24 * 60 * 60
 _KEY_RE = re.compile(rf"{PREFIX}([A-Za-z0-9.]+)__[0-9a-f]+\.json")
 
 
@@ -47,6 +50,23 @@ class ReportsClient:
     def put_pins(self, pins: list[str]) -> None:
         self._s3.put_object(
             Bucket=settings.reports_bucket, Key=PINS_KEY, Body=json.dumps(pins).encode(), ContentType="application/json"
+        )
+
+    # Descriptions rarely change, so they're reused across reports (and live outside reports/, like pins).
+    def get_about(self, ticker: str) -> About | None:
+        try:
+            body = self._s3.get_object(Bucket=settings.reports_bucket, Key=f"about/{ticker}.json")["Body"].read()
+            cached = CachedAbout.model_validate_json(body)
+        except (self._s3.exceptions.NoSuchKey, ValidationError):
+            return None
+        return cached.about if time.time() - cached.createdAt < ABOUT_MAX_AGE else None
+
+    def put_about(self, ticker: str, about: About) -> None:
+        self._s3.put_object(
+            Bucket=settings.reports_bucket,
+            Key=f"about/{ticker}.json",
+            Body=CachedAbout(createdAt=int(time.time()), about=about).model_dump_json().encode(),
+            ContentType="application/json",
         )
 
     # A report's follow-up chat lives beside it (not matched by _KEY_RE, so it stays out of history).

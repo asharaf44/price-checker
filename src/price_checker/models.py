@@ -59,11 +59,24 @@ class SymbolMatch(BaseModel):
     type: str
 
 
+class About(BaseModel):
+    name: str
+    summary: str
+    sources: list[str]
+
+
+class CachedAbout(BaseModel):
+    createdAt: int
+    about: About
+
+
 class Report(BaseModel):
     status: str
     ticker: Ticker
     createdAt: int
     report: str | None = None
+    # What the company, fund or index is; can arrive while the report is still pending.
+    about: About | None = None
     explanation: Explanation | None = None
     # Simpler rewrites of the (pro) explanation, same facts.
     versions: dict[Level, Explanation] = {}
