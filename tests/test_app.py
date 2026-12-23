@@ -354,10 +354,11 @@ def test_invalid_feedback_rejected():
 
 
 def test_quote(monkeypatch):
-    monkeypatch.setattr(app_module, "fetch_quote", lambda t: Quote(price=293.26, previousClose=273.8, index=False))
+    monkeypatch.setattr(app_module, "fetch_quote", lambda t: Quote(price=2.5, previousClose=2, index=False, closes=[2, 2.5]))
     response = app.resolve(_event(body='{"quote": "ddog"}'), None)
     assert response["statusCode"] == 200
-    assert json.loads(response["body"]) == {"price": 293.26, "previousClose": 273.8, "index": False}
+    quote = {"price": 2.5, "previousClose": 2, "index": False, "name": None, "closes": [2, 2.5]}
+    assert json.loads(response["body"]) == quote
 
 
 def test_pins_saved_and_listed(monkeypatch):

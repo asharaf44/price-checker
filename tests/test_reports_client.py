@@ -1,4 +1,5 @@
 import io
+import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -109,3 +110,25 @@ def test_history_leaves_chats_out(client):
     report = b'{"status": "COMPLETED"}'
     _files(client, [("reports/chats/a1.json", 2, b"{}"), ("reports/FIG__a1.json", 1, report)])
     assert [item.path for item in client.list_history()] == ["/reports/FIG__a1.json"]
+
+
+def _report(**explanation):
+    fields = {"direction": "up", "pctMove": 8.75, "summary": "AMZN rose 8.75%.", "reasons": [], "bottomLine": "b"}
+    return json.dumps({"status": "COMPLETED", "explanation": fields | {"terms": [], "sources": []} | explanation})
+
+
+@pytest.mark.parametrize(
+    "body, why, move",
+    [
+        (_report(headline="Tech stocks rebounded"), "Tech stocks rebounded", 8.75),
+        (_report(headline=None), "AMZN rose 8.75%.", 8.75),
+        (_report(), "AMZN rose 8.75%.", 8.75),  # written before headlines
+        ('{"status": "PENDING", "explanation": null}', None, None),
+        ('{"status": "COMPLETED", "report": "Old text report"}', None, None),
+        ("{broken", None, None),
+    ],
+)
+def test_history_says_why_each_stock_moved(client, body, why, move):
+    _files(client, [("reports/AMZN__a1.json", 1, body.encode())])
+    [item] = client.list_history()
+    assert (item.why, item.pctMove) == (why, move)

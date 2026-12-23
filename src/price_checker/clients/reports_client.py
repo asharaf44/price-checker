@@ -114,12 +114,18 @@ class ReportsClient:
                 return json.dumps(data["explanation"]), data.get("createdAt", 0)
         return None
 
-    def _meta(self, key: str) -> tuple[str, str | None]:
+    def _meta(self, key: str) -> dict:
         try:
             data = json.loads(self._s3.get_object(Bucket=settings.reports_bucket, Key=key)["Body"].read())
-            return data.get("status", "COMPLETED"), data.get("error")
+            explanation = data.get("explanation") or {}
+            return {
+                "status": data.get("status", "COMPLETED"),
+                "error": data.get("error"),
+                "why": explanation.get("headline") or explanation.get("summary"),
+                "pctMove": explanation.get("pctMove"),
+            }
         except Exception:
-            return "COMPLETED", None
+            return {"status": "COMPLETED"}
 
     def list_history(self) -> list[HistoryItem]:
         objects = self._s3.list_objects_v2(Bucket=settings.reports_bucket, Prefix=PREFIX).get("Contents", [])
@@ -131,6 +137,5 @@ class ReportsClient:
         matched.sort(key=lambda x: x[2], reverse=True)
         items = []
         for key, ticker, date in matched[:200]:
-            status, error = self._meta(key)
-            items.append(HistoryItem(ticker=ticker, path="/" + key, date=date, status=status, error=error))
+            items.append(HistoryItem(ticker=ticker, path="/" + key, date=date, **self._meta(key)))
         return items

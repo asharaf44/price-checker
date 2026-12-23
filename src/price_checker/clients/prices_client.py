@@ -50,11 +50,19 @@ def _to_match(quote: dict) -> SymbolMatch | None:
 
 
 def fetch_quote(ticker: str) -> Quote:
-    meta = _chart(ticker, "1d")["meta"]
+    result = _chart(ticker, "1mo")
+    meta, price = result["meta"], result["meta"]["regularMarketPrice"]
+    # The latest day is left out, because its row may be empty or a little behind the price.
+    latest = _day(meta["regularMarketTime"])
+    closes = result["indicators"]["quote"][0].get("close", [])
+    earlier = [round(c, 2) for ts, c in zip(result.get("timestamp", []), closes) if c is not None and _day(ts) < latest]
     return Quote(
-        price=meta["regularMarketPrice"],
-        previousClose=meta["chartPreviousClose"],
+        price=price,
+        # A new listing has no earlier day, so Yahoo's own value (the close before the whole chart) is all there is.
+        previousClose=earlier[-1] if earlier else meta["chartPreviousClose"],
         index=meta["instrumentType"] == "INDEX",
+        name=meta.get("longName") or meta.get("shortName"),
+        closes=[*earlier, price],
     )
 
 

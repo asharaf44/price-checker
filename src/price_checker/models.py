@@ -40,6 +40,12 @@ class Term(BaseModel):
 class Explanation(BaseModel):
     direction: Literal["up", "down", "flat", "unknown"]
     pctMove: float | None = Field(description="Recent % move, e.g. -4.2, or null if not found")
+    # Old reports don't have one.
+    headline: str | None = Field(
+        None,
+        description="The main cause alone, in at most 10 plain words a beginner understands, e.g. 'A big bank cut its "
+        "rating'. No ticker, date or % move, because they're shown beside it. If no cause was found, 'No clear cause'",
+    )
     summary: str = Field(description="One sentence stating the move from the price table and its main cause")
     reasons: list[Reason]
     bottomLine: str
@@ -92,6 +98,9 @@ class HistoryItem(BaseModel):
     date: str
     status: str
     error: str | None = None
+    # The report's main cause in short, and the move it explains.
+    why: str | None = None
+    pctMove: float | None = None
 
 
 class WorkerEvent(BaseModel):
@@ -145,6 +154,8 @@ class Quote(BaseModel):
     price: float
     previousClose: float
     index: bool
+    name: str | None = None
+    closes: list[float] = Field([], description="About a month of daily closes, ending with the current price")
 
 
 class Turn(BaseModel):

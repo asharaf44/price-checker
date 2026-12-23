@@ -48,7 +48,8 @@ SUBMIT_TOOL = {
     "strict": True,
     "input_schema": anthropic.transform_schema(Explanation),
 }
-# Required for the model only; stored reports from before tickers existed still load with the default.
+# Required for the model only; stored reports from before these existed still load with the defaults.
+SUBMIT_TOOL["input_schema"]["required"].append("headline")
 SUBMIT_TOOL["input_schema"]["$defs"]["Reason"]["required"].append("tickers")
 
 
@@ -171,8 +172,9 @@ def _system() -> str:
         "whole market moved). Base every reason on an article from your search results, preferring news "
         "articles from reputable outlets over quote pages. If you can't find a cause, say so plainly instead "
         "of guessing, and never invent numbers, news, or reasons.\n\n"
-        "When done, call submit_report with a one-sentence summary, 2-4 short reasons, and a one-sentence "
-        "bottom line. Never tell anyone to buy or sell, and don't add a not-financial-advice disclaimer."
+        "When done, call submit_report with a short headline, a one-sentence summary, 2-4 short reasons, "
+        "and a one-sentence bottom line. Never tell anyone to buy or sell, and don't add a not-financial-advice "
+        "disclaimer."
     )
 
 

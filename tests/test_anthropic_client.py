@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from price_checker.clients import anthropic_client
-from price_checker.clients.anthropic_client import AnthropicClient
+from price_checker.clients.anthropic_client import SUBMIT_TOOL, AnthropicClient
 from price_checker.models import About, Explanation, Level, Price, SymbolMatch, Turn
 
 EXPLANATION = {
@@ -273,3 +273,11 @@ def test_answer_apologizes_when_refused():
 def test_answer_fails_without_text(responses):
     with pytest.raises(RuntimeError):
         _answer(_client(*responses))
+
+
+def test_every_new_report_must_have_a_headline():
+    # Older saved reports don't, so only the model's schema requires it.
+    assert "headline" in SUBMIT_TOOL["input_schema"]["required"]
+    assert Explanation(
+        direction="up", pctMove=1, summary="s", reasons=[], bottomLine="b", terms=[], sources=[]
+    ).headline is None

@@ -62,13 +62,54 @@ def test_fetch_prices_failure_returns_empty():
         assert fetch_prices("AAPL") == []
 
 
-def test_fetch_quote_reads_price_and_previous_close():
-    meta = {"regularMarketPrice": 27366.17, "chartPreviousClose": 27193.34, "instrumentType": "INDEX"}
-    chart = {"chart": {"result": [{"meta": meta}]}}
+def _quote(closes, meta, ticker="NVDA"):
+    # Trading days Dec 18, 21 and 22, at the 9:30 open.
+    times = [1797604200, 1797863400, 1797949800][: len(closes)]
+    chart = {"chart": {"result": [{"meta": meta, "timestamp": times, "indicators": {"quote": [{"close": closes}]}}]}}
     with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(chart).encode())) as urlopen:
-        quote = fetch_quote("IXIC")
-    assert (quote.price, quote.previousClose, quote.index) == (27366.17, 27193.34, True)
-    assert "/chart/%5EIXIC?range=1d" in urlopen.call_args.args[0].full_url
+        return fetch_quote(ticker), urlopen
+
+
+# "chartPreviousClose" is the close before the whole month, not before today.
+META = {
+    "regularMarketPrice": 134.93,
+    "regularMarketTime": 1797973200,  # Dec 22, 16:00
+    "chartPreviousClose": 125.53,
+    "instrumentType": "EQUITY",
+    "longName": "NVIDIA Corporation",
+}
+
+
+@pytest.mark.parametrize("today", [None, 134.93, 134.5])
+def test_fetch_quote_compares_with_the_last_close_before_today(today):
+    quote, urlopen = _quote([141.22, 141.4400024, today], META)
+    assert (quote.price, quote.previousClose, quote.index) == (134.93, 141.44, False)
+    assert quote.closes == [141.22, 141.44, 134.93]
+    assert quote.name == "NVIDIA Corporation"
+    assert "/chart/NVDA?range=1mo" in urlopen.call_args.args[0].full_url
+
+
+def test_fetch_quote_before_the_market_opens():
+    # Yahoo still gives yesterday's price, so the change is yesterday's too.
+    quote, _ = _quote([141.22, 141.44], META | {"regularMarketPrice": 141.44, "regularMarketTime": 1797886800})
+    assert (quote.price, quote.previousClose, quote.closes) == (141.44, 141.22, [141.22, 141.44])
+
+
+def test_fetch_quote_skips_days_without_a_close():
+    quote, _ = _quote([141.22, None, None], META)
+    assert (quote.previousClose, quote.closes) == (141.22, [141.22, 134.93])
+
+
+def test_fetch_quote_on_a_first_trading_day():
+    quote, _ = _quote([], META)
+    assert (quote.previousClose, quote.closes) == (125.53, [134.93])
+
+
+def test_fetch_quote_for_an_index():
+    meta = META | {"instrumentType": "INDEX", "longName": None, "shortName": "NASDAQ Composite"}
+    quote, urlopen = _quote([141.22, 141.44, None], meta, "IXIC")
+    assert (quote.index, quote.name) == (True, "NASDAQ Composite")
+    assert "/chart/%5EIXIC?" in urlopen.call_args.args[0].full_url
 
 
 def _search(quotes, query="figma"):
