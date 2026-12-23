@@ -24,6 +24,27 @@ def test_fetch_prices_parses_closes():
     assert [(p.date, p.close) for p in prices] == [("2026-09-10", 326.57), ("2026-09-14", 333.08)]
 
 
+def _evening(market_time):
+    # After the close Yahoo leaves the day's row empty for a while, but already gives its price in "meta".
+    meta = {"regularMarketPrice": 196.4512, "regularMarketTime": market_time}
+    closes = {"quote": [{"close": [204.14, None]}]}
+    return {"chart": {"result": [{"meta": meta, "timestamp": [1797863400, 1797949800], "indicators": closes}]}}
+
+
+def test_fetch_prices_fills_in_the_latest_day():
+    chart = _evening(1797973201)
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(chart).encode())):
+        prices = fetch_prices("DDOG")
+    assert [(p.date, p.close) for p in prices] == [("2026-12-21", 204.14), ("2026-12-22", 196.45)]
+
+
+def test_fetch_prices_does_not_use_an_older_price_for_the_latest_day():
+    chart = _evening(1797886801)
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(chart).encode())):
+        prices = fetch_prices("DDOG")
+    assert [p.date for p in prices] == ["2026-12-21"]
+
+
 def test_fetch_prices_adds_caret_for_indexes():
     with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(CHART).encode())) as urlopen:
         fetch_prices("IXIC")

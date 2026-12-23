@@ -58,13 +58,21 @@ def fetch_quote(ticker: str) -> Quote:
     )
 
 
+def _day(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
+
+
 def fetch_prices(ticker: str) -> list[Price]:
     # Best-effort: a missing chart shouldn't fail the report.
     try:
         result = _chart(ticker, "1mo")
         closes = result["indicators"]["quote"][0]["close"]
+        # For a while after the close, Yahoo gives the day's price only in "meta".
+        meta, latest = result.get("meta", {}), result["timestamp"][-1]
+        if closes[-1] is None and _day(meta.get("regularMarketTime", 0)) == _day(latest):
+            closes[-1] = meta["regularMarketPrice"]
         return [
-            Price(date=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d"), close=round(close, 2))
+            Price(date=_day(ts), close=round(close, 2))
             for ts, close in zip(result["timestamp"], closes)
             if close is not None
         ]

@@ -3,6 +3,7 @@ import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import anthropic
 import boto3
@@ -85,6 +86,11 @@ CHAT_TOOLS = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 
 MAX_CHAT_REQUESTS = 8
 
 
+def _today() -> str:
+    # The US market's date, which an evening in New York still shares.
+    return datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
+
 def _chat_system(level: Level, has_report: bool) -> str:
     if has_report:
         job = (
@@ -103,7 +109,8 @@ def _chat_system(level: Level, has_report: bool) -> str:
     return (
         f"{job} You're writing for {AUDIENCE[level]}. {length}\n\n"
         "Take every price or % move from the price table or get_prices, not from articles or memory. Search only as "
-        "much as the question needs. If you can't find the answer, say so plainly instead of guessing, and never "
+        "much as the question needs. Prefer news from reputable outlets over reposts, forums and quote pages. "
+        "If you can't find the answer, say so plainly instead of guessing, and never "
         "invent numbers, news, or reasons. Use friendly markdown and briefly define any jargon. Sources are linked for "
         "you, so don't list them. Never tell anyone to buy or sell, and don't add a not-financial-advice disclaimer."
     )
@@ -279,7 +286,7 @@ class AnthropicClient:
         on_step: Callable[[str], None],
     ) -> str:
         """Answers in markdown. `context` is the report the chat is about, if it's about one."""
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = _today()
         messages: list[dict] = []
         for turn in turns:
             messages.append({"role": "user", "content": f"Question: {turn.question}"})
@@ -389,7 +396,7 @@ class AnthropicClient:
             table, _, days = moves
             big = sorted(days, key=lambda d: -abs(d[1]))[:2]
             facts = f"\n\n{table}\nExplain this move, especially {' and '.join(f'{d} ({c:+.2f}%)' for d, c in big)}."
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = _today()
         # With a prior report, do a leaner "what's changed" search; from scratch, search wider.
         if prior:
             since = datetime.fromtimestamp(prior[1], timezone.utc).strftime("%Y-%m-%d")

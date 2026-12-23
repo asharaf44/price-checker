@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -191,6 +192,18 @@ def test_answer_sends_the_report_and_earlier_turns():
     assert "REPORT" not in messages[2]["content"] and messages[2]["content"].endswith("Question: Q2")
     assert "a curious 10-year-old" in sent["system"]
     assert sent["tools"][0]["max_uses"] == 3
+
+
+def test_today_is_the_date_in_new_york(monkeypatch):
+    class Evening(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 23, 2, 46, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(anthropic_client, "datetime", Evening)
+    client = _client(_response("end_turn", [_text("A")]))
+    _answer(client)
+    assert "Today is 2026-12-22." in _sent(client)["messages"][0]["content"]
 
 
 def test_answer_works_without_a_report():
