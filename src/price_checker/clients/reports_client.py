@@ -7,16 +7,19 @@ import boto3
 from pydantic import ValidationError
 
 from price_checker.config import settings
-from price_checker.models import About, CachedAbout, Chat, HistoryItem, Report
+from price_checker.models import About, CachedAbout, Chat, ChatItem, HistoryItem, Report
 
 PREFIX = "reports/"
+CHATS_PREFIX = "reports/chats/"  # chats that aren't about one report
+MAX_CHATS_LISTED = 20
 PINS_KEY = "watchlist.json"  # outside reports/, so the 90-day lifecycle rule doesn't expire it
 ABOUT_MAX_AGE = 30 * 24 * 60 * 60
 _KEY_RE = re.compile(rf"{PREFIX}([A-Za-z0-9.]+)__[0-9a-f]+\.json")
 
 
-def _chat_key(key: str) -> str:
-    return key.removesuffix(".json") + ".chat.json"
+def chat_key(key: str) -> str:
+    """Where the chat about a report is saved, or the same key for a chat of its own."""
+    return key if key.startswith(CHATS_PREFIX) else key.removesuffix(".json") + ".chat.json"
 
 
 class ReportsClient:
@@ -69,10 +72,10 @@ class ReportsClient:
             ContentType="application/json",
         )
 
-    # A report's follow-up chat lives beside it (not matched by _KEY_RE, so it stays out of history).
+    # A report's follow-up chat lives beside it (chats aren't matched by _KEY_RE, so they stay out of history).
     def get_chat(self, key: str) -> Chat:
         try:
-            body = self._s3.get_object(Bucket=settings.reports_bucket, Key=_chat_key(key))["Body"].read()
+            body = self._s3.get_object(Bucket=settings.reports_bucket, Key=chat_key(key))["Body"].read()
         except self._s3.exceptions.NoSuchKey:
             return Chat()
         return Chat.model_validate_json(body)
@@ -80,10 +83,23 @@ class ReportsClient:
     def put_chat(self, key: str, chat: Chat) -> None:
         self._s3.put_object(
             Bucket=settings.reports_bucket,
-            Key=_chat_key(key),
+            Key=chat_key(key),
             Body=chat.model_dump_json().encode(),
             ContentType="application/json",
         )
+
+    def list_chats(self) -> list[ChatItem]:
+        objects = self._s3.list_objects_v2(Bucket=settings.reports_bucket, Prefix=CHATS_PREFIX).get("Contents", [])
+        items = []
+        for obj in sorted(objects, key=lambda o: o["LastModified"], reverse=True)[:MAX_CHATS_LISTED]:
+            try:
+                chat = self.get_chat(obj["Key"])
+            except ValidationError:
+                continue
+            first = chat.turns[0].question if chat.turns else chat.asking.question if chat.asking else None
+            if first:
+                items.append(ChatItem(path="/" + obj["Key"], title=first, date=obj["LastModified"].isoformat()))
+        return items
 
     def latest_completed(self, ticker: str) -> tuple[str, int] | None:
         objects = self._s3.list_objects_v2(Bucket=settings.reports_bucket, Prefix=f"{PREFIX}{ticker}__").get(

@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from price_checker.clients.prices_client import fetch_prices, fetch_quote, search_symbols
+from price_checker.clients.prices_client import fetch_prices, fetch_quote, price_summary, search_symbols
 
 CHART = {
     "chart": {
@@ -105,3 +105,15 @@ def test_search_symbols_skips_entries_without_a_symbol():
 def test_search_symbols_spells_share_classes_like_yahoo(query, sent):
     _, urlopen = _search([], query=query)
     assert sent in urlopen.call_args.args[0].full_url
+
+
+def test_price_summary_covers_the_week_and_month():
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(CHART).encode())):
+        summary = price_summary("AAPL")
+    assert "Mon 2026-09-14: close 333.08 (+1.99%)" in summary
+    assert summary.endswith("Since 2026-09-10 (close 326.57): +1.99%.")
+
+
+def test_price_summary_missing():
+    with patch("urllib.request.urlopen", side_effect=OSError("down")):
+        assert price_summary("ZZZZ") is None

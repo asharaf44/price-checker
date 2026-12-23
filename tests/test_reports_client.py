@@ -1,11 +1,12 @@
 import io
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
 
 from price_checker.clients import reports_client
 from price_checker.clients.reports_client import ReportsClient
-from price_checker.models import About, CachedAbout
+from price_checker.models import About, Asking, CachedAbout, Chat, Turn
 
 NOW = 1_800_000_000
 DAY = 86400
@@ -60,3 +61,51 @@ def test_put_about_saves_outside_reports(client):
     saved = client._s3.put_object.call_args.kwargs
     assert saved["Key"] == "about/FIG.json"
     assert CachedAbout.model_validate_json(saved["Body"]) == CachedAbout(createdAt=NOW, about=ABOUT)
+
+
+def test_chats_are_saved_beside_their_report_or_on_their_own(client):
+    client.put_chat("reports/FIG__a1.json", Chat())
+    client.put_chat("reports/chats/ab12.json", Chat())
+    keys = [call.kwargs["Key"] for call in client._s3.put_object.call_args_list]
+    assert keys == ["reports/FIG__a1.chat.json", "reports/chats/ab12.json"]
+
+
+def _files(client, chats):
+    client._s3.list_objects_v2.return_value = {
+        "Contents": [
+            {"Key": key, "LastModified": datetime(2026, 12, day, tzinfo=timezone.utc)} for key, day, _ in chats
+        ]
+    }
+    bodies = {key: body for key, _, body in chats}
+    client._s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(bodies[Key])}
+
+
+def test_lists_chats_newest_first_by_their_first_question(client):
+    answered = Chat(turns=[Turn(question="Why?", answer="A"), Turn(question="And?", answer="B")])
+    waiting = Chat(asking=Asking(question="What now?", askedAt=NOW))
+    _files(
+        client,
+        [
+            ("reports/chats/a1.json", 1, answered.model_dump_json().encode()),
+            ("reports/chats/b2.json", 3, waiting.model_dump_json().encode()),
+            ("reports/chats/c3.json", 2, b"{broken"),
+        ],
+    )
+    assert [(c.path, c.title, c.date[:10]) for c in client.list_chats()] == [
+        ("/reports/chats/b2.json", "What now?", "2026-12-03"),
+        ("/reports/chats/a1.json", "Why?", "2026-12-01"),
+    ]
+    assert client._s3.list_objects_v2.call_args.kwargs["Prefix"] == "reports/chats/"
+
+
+def test_lists_at_most_20_chats(client):
+    body = Chat(turns=[Turn(question="Q", answer="A")]).model_dump_json().encode()
+    _files(client, [(f"reports/chats/{day:02}.json", day, body) for day in range(1, 29)])
+    chats = client.list_chats()
+    assert (len(chats), chats[0].path) == (20, "/reports/chats/28.json")
+
+
+def test_history_leaves_chats_out(client):
+    report = b'{"status": "COMPLETED"}'
+    _files(client, [("reports/chats/a1.json", 2, b"{}"), ("reports/FIG__a1.json", 1, report)])
+    assert [item.path for item in client.list_history()] == ["/reports/FIG__a1.json"]

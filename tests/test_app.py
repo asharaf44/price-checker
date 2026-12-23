@@ -9,7 +9,7 @@ import pytest
 from price_checker import app as app_module
 from price_checker.app import app, worker_handler
 from price_checker.clients.anthropic_client import _system
-from price_checker.models import About, Chat, Explanation, Level, Quote, Report, Turn
+from price_checker.models import About, Asking, Chat, ChatItem, Explanation, Level, Quote, Report, Turn
 
 
 def _event(method="POST", path="/api", body=None):
@@ -181,58 +181,163 @@ def test_known_ticker_skips_resolve(monkeypatch, known):
         anthropic.resolve_ticker.assert_called_once_with("ddog", ["match"])
 
 
-def test_follow_up_answers_from_report(monkeypatch):
-    reports = MagicMock()
+REPORT_PATH = "/reports/DDOG__abc123.json"
+CHAT_PATH = "/reports/chats/0123456789abcdef0123456789abcdef.json"
+LAMBDA = SimpleNamespace(invoked_function_arn="arn")
+NOW = 1_800_000_000
+OLD = Turn(question="Old?", answer="Old.")
+
+
+@pytest.fixture
+def chats(monkeypatch):
+    """Chat files kept in memory; `events` records saves, worker starts and answers in order."""
+    files, events = {}, []
+    reports, claude, lambda_client = MagicMock(), MagicMock(), MagicMock()
+
+    def put_chat(key, chat):
+        files[key] = chat.model_copy(deep=True)
+        events.append(files[key])
+
     reports.get.return_value = Report(status="COMPLETED", ticker="DDOG", createdAt=1, report="It went up.")
-    reports.get_chat.return_value = Chat()
-    client = MagicMock()
-    client.answer_follow_up.return_value = "Because of earnings."
+    reports.get_chat.side_effect = lambda key: files.get(key, Chat()).model_copy(deep=True)
+    reports.put_chat.side_effect = put_chat
+    lambda_client.invoke.side_effect = lambda **kwargs: events.append(json.loads(kwargs["Payload"]))
+    claude.answer.return_value = "Because of earnings."
     monkeypatch.setattr(app_module, "reports", reports)
-    monkeypatch.setattr(app_module, "anthropic_client", client)
-
-    body = json.dumps({"path": "/reports/DDOG__abc123.json", "question": "What's guidance?"})
-    response = app.resolve(_event(body=body), None)
-
-    assert response["statusCode"] == 200
-    assert json.loads(response["body"]) == {"answer": "Because of earnings."}
-    reports.get.assert_called_once_with("reports/DDOG__abc123.json")
-    client.answer_follow_up.assert_called_once_with("DDOG", Level.PRO, "It went up.", [], "What's guidance?")
-    reports.put_chat.assert_called_once_with(
-        "reports/DDOG__abc123.json", Chat(turns=[Turn(question="What's guidance?", answer="Because of earnings.")])
-    )
+    monkeypatch.setattr(app_module, "anthropic_client", claude)
+    monkeypatch.setattr(app_module, "lambda_client", lambda_client)
+    monkeypatch.setattr(app_module.time, "time", lambda: NOW)
+    return SimpleNamespace(files=files, events=events, reports=reports, claude=claude, lambda_client=lambda_client)
 
 
-def test_follow_up_knows_what_the_company_is(monkeypatch):
-    reports, client = MagicMock(), MagicMock()
-    reports.get.return_value = Report(
-        status="COMPLETED", ticker="FIG", createdAt=1, report="It went up.", about=ABOUT
-    )
-    reports.get_chat.return_value = Chat()
-    client.answer_follow_up.return_value = "They make design software."
-    monkeypatch.setattr(app_module, "reports", reports)
-    monkeypatch.setattr(app_module, "anthropic_client", client)
-
-    body = json.dumps({"path": "/reports/FIG__abc123.json", "question": "What do they do?"})
-    response = app.resolve(_event(body=body), None)
-
-    assert response["statusCode"] == 200
-    text = client.answer_follow_up.call_args.args[2]
-    assert text == "It went up.\n\nAbout Figma, Inc.: Makes design software."
+def _ask(path=REPORT_PATH, question="Why?"):
+    return app.resolve(_event(body=json.dumps({"path": path, "question": question, "level": "kid"})), LAMBDA)
 
 
-def test_follow_up_waits_for_the_report_even_with_a_description(monkeypatch):
-    reports = MagicMock()
-    reports.get.return_value = Report(status="PENDING", ticker="FIG", createdAt=1, about=ABOUT)
-    monkeypatch.setattr(app_module, "reports", reports)
+def test_question_is_saved_then_handed_to_the_worker(chats):
+    chats.files["reports/DDOG__abc123.json"] = Chat(turns=[OLD])
+    response = _ask()
+    assert response["statusCode"] == 202
+    assert json.loads(response["body"]) == {"path": "/reports/DDOG__abc123.chat.json"}
+    assert chats.events == [
+        Chat(turns=[OLD], asking=Asking(question="Why?", askedAt=NOW)),
+        {"path": REPORT_PATH, "level": "kid"},
+    ]
 
-    body = json.dumps({"path": "/reports/FIG__abc123.json", "question": "What do they do?"})
-    assert app.resolve(_event(body=body), None)["statusCode"] == 400
+
+def test_general_question_needs_no_report(chats):
+    response = _ask(CHAT_PATH)
+    assert json.loads(response["body"]) == {"path": CHAT_PATH}
+    chats.reports.get.assert_not_called()
+    assert len(chats.events) == 2
 
 
-def test_follow_up_rejects_non_report_path():
-    body = json.dumps({"path": "/index.html", "question": "Why?"})
-    response = app.resolve(_event(body=body), None)
+@pytest.mark.parametrize(
+    "path", ["/index.html", "/reports/chats/ABC.json", "/reports/chats/../DDOG__a.json", "/reports/DDOG__a.chat.json"]
+)
+def test_question_rejects_other_paths(chats, path):
+    assert _ask(path)["statusCode"] == 400
+    assert chats.events == []
+
+
+def test_question_waits_for_the_report_even_with_a_description(chats):
+    chats.reports.get.return_value = Report(status="PENDING", ticker="FIG", createdAt=1, about=ABOUT)
+    assert _ask()["statusCode"] == 400
+    assert chats.events == []
+
+
+def test_asking_the_same_thing_again_does_not_answer_twice(chats):
+    _ask()
+    assert _ask()["statusCode"] == 202
+    assert len(chats.events) == 2
+
+
+def test_a_different_question_waits_its_turn(chats):
+    _ask()
+    response = _ask(question="And then?")
     assert response["statusCode"] == 400
+    assert "last question" in json.loads(response["body"])["message"]
+    assert len(chats.events) == 2
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        Asking(question="Why?", askedAt=NOW - 6 * 60 - 1),
+        Asking(question="Why?", askedAt=NOW, error="Couldn't answer that."),
+    ],
+)
+def test_dead_or_failed_questions_can_be_asked_again(chats, stuck):
+    chats.files["reports/DDOG__abc123.json"] = Chat(turns=[OLD], asking=stuck)
+    assert _ask()["statusCode"] == 202
+    assert chats.events[0] == Chat(turns=[OLD], asking=Asking(question="Why?", askedAt=NOW))
+
+
+def test_failing_to_start_leaves_the_question_free_to_retry(chats):
+    chats.lambda_client.invoke.side_effect = RuntimeError("throttled")
+    with pytest.raises(RuntimeError):
+        _ask()
+    assert chats.files["reports/DDOG__abc123.json"].asking.error
+
+
+def test_worker_answers_and_shows_progress(chats):
+    def answer(level, context, turns, question, on_step):
+        on_step("Searching: DDOG news")
+        on_step("Searching: DDOG news")
+        assert (level, context, turns, question) == (Level.KID, "It went up.", [OLD], "Why?")
+        return "Because of earnings."
+
+    chats.claude.answer.side_effect = answer
+    key = "reports/DDOG__abc123.json"
+    chats.files[key] = Chat(turns=[OLD], asking=Asking(question="Why?", askedAt=NOW))
+    app_module.answer_handler({"path": REPORT_PATH, "level": "kid"})
+    assert chats.events == [
+        Chat(turns=[OLD], asking=Asking(question="Why?", askedAt=NOW, progress=["Searching: DDOG news"])),
+        Chat(turns=[OLD, Turn(question="Why?", answer="Because of earnings.")]),
+    ]
+
+
+def test_worker_answers_general_questions_without_a_report(chats):
+    chats.files[CHAT_PATH[1:]] = Chat(asking=Asking(question="Why?", askedAt=NOW))
+    app_module.answer_handler({"path": CHAT_PATH, "level": "pro"})
+    assert chats.claude.answer.call_args.args[:4] == (Level.PRO, None, [], "Why?")
+    chats.reports.get.assert_not_called()
+
+
+def test_worker_failure_keeps_the_chat(chats):
+    chats.claude.answer.side_effect = RuntimeError("secret detail")
+    key = "reports/DDOG__abc123.json"
+    chats.files[key] = Chat(turns=[OLD], asking=Asking(question="Why?", askedAt=NOW))
+    app_module.answer_handler({"path": REPORT_PATH, "level": "kid"})
+    saved = chats.files[key]
+    assert saved.turns == [OLD]
+    assert saved.asking.question == "Why?"
+    assert saved.asking.error == "Couldn't answer that. Please try again."
+
+
+def test_answers_know_the_prices_and_the_company(chats):
+    prices = [{"date": "2026-10-01", "close": 100}, {"date": "2026-10-02", "close": 110}]
+    chats.reports.get.return_value = Report(
+        status="COMPLETED", ticker="FIG", createdAt=1, report="It went up.", about=ABOUT, prices=prices
+    )
+    chats.files["reports/DDOG__abc123.json"] = Chat(asking=Asking(question="Why?", askedAt=NOW))
+    app_module.answer_handler({"path": REPORT_PATH, "level": "kid"})
+    context = chats.claude.answer.call_args.args[1]
+    assert context.startswith("It went up.\n\nDaily closes")
+    assert context.endswith("\n\nAbout Figma, Inc.: Makes design software.")
+
+
+def test_handler_routes_each_event(monkeypatch):
+    answer, worker = MagicMock(), MagicMock()
+    monkeypatch.setattr(app_module, "answer_handler", answer)
+    monkeypatch.setattr(app_module, "worker_handler", worker)
+    context = SimpleNamespace(
+        function_name="f", memory_limit_in_mb=1, invoked_function_arn="arn", aws_request_id="1"
+    )
+    app_module.handler({"path": CHAT_PATH, "level": "pro"}, context)
+    app_module.handler(JOB, context)
+    answer.assert_called_once()
+    worker.assert_called_once()
 
 
 def test_feedback_logged(caplog):
@@ -259,6 +364,7 @@ def test_pins_saved_and_listed(monkeypatch):
     reports = MagicMock()
     reports.list_history.return_value = []
     reports.get_pins.return_value = ["DDOG"]
+    reports.list_chats.return_value = [ChatItem(path=CHAT_PATH, title="Why?", date="2026-12-22T00:00:00+00:00")]
     monkeypatch.setattr(app_module, "reports", reports)
 
     response = app.resolve(_event(body='{"pins": ["ddog", "tsla"]}'), None)
@@ -266,4 +372,8 @@ def test_pins_saved_and_listed(monkeypatch):
     reports.put_pins.assert_called_once_with(["DDOG", "TSLA"])
 
     response = app.resolve(_event(method="GET"), None)
-    assert json.loads(response["body"]) == {"reports": [], "pins": ["DDOG"]}
+    assert json.loads(response["body"]) == {
+        "reports": [],
+        "pins": ["DDOG"],
+        "chats": [{"path": CHAT_PATH, "title": "Why?", "date": "2026-12-22T00:00:00+00:00"}],
+    }

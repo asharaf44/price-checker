@@ -2,15 +2,16 @@ import json
 import re
 from collections.abc import Callable
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import anthropic
 import boto3
 from aws_lambda_powertools import Logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from price_checker.clients.prices_client import recent_moves
+from price_checker.clients.prices_client import price_summary, recent_moves
 from price_checker.config import settings
-from price_checker.models import INDEXES, About, Explanation, Level, Price, SymbolMatch, Turn
+from price_checker.models import INDEXES, About, Explanation, Level, Price, SymbolMatch, Ticker, Turn
 
 logger = Logger(child=True)
 
@@ -62,6 +63,93 @@ ABOUT_TOOL = {
     "strict": True,
     "input_schema": anthropic.transform_schema(_AboutDraft),
 }
+
+PRICES_TOOL = {
+    "name": "get_prices",
+    "description": "Daily closing prices from Yahoo Finance: the last 5 trading days and the change over a month.",
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "ticker": {
+                "type": "string",
+                "description": f"A US ticker such as AMD or BRK.B, or an index: {', '.join(INDEXES)}",
+            }
+        },
+        "required": ["ticker"],
+        "additionalProperties": False,
+    },
+}
+CHAT_TOOLS = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}, PRICES_TOOL]
+# Requests one answer may take. Each batch of price lookups or paused search needs another.
+MAX_CHAT_REQUESTS = 8
+
+
+def _chat_system(level: Level, has_report: bool) -> str:
+    if has_report:
+        job = (
+            "You answer follow-up questions about an explanation of why a stock moved, which comes with a price "
+            "table and a company description. Answer from those when they cover the question. When they don't, "
+            "or the user asks about something newer, search the web."
+        )
+        length = "Reply in one short paragraph of at most 3 sentences."
+    else:
+        job = (
+            "You answer questions about stocks, companies and markets. Search the web for anything that may have "
+            "changed since your training, such as news, results or why something moved. Explain general ideas "
+            "without searching."
+        )
+        length = "Reply in under about 120 words. Lead with the answer. Use short paragraphs, not tables or headings."
+    return (
+        f"{job} You're writing for {AUDIENCE[level]}. {length}\n\n"
+        "Take every price or % move from the price table or get_prices, not from articles or memory. Search only as "
+        "much as the question needs. If you can't find the answer, say so plainly instead of guessing, and never "
+        "invent numbers, news, or reasons. Use friendly markdown and briefly define any jargon. Sources are linked for "
+        "you, so don't list them. Never tell anyone to buy or sell, and don't add a not-financial-advice disclaimer."
+    )
+
+
+def _source_links(block) -> str:
+    urls = dict.fromkeys(c.url for c in getattr(block, "citations", None) or [])
+    links = []
+    for url in urls:
+        parts = urlparse(url)
+        if parts.scheme in ("http", "https"):
+            # A bare parenthesis would end the markdown link early.
+            safe = url.replace("(", "%28").replace(")", "%29")
+            links.append(f"[{parts.netloc.removeprefix('www.')}]({safe})")
+    return f" ({', '.join(links)})" if links else ""
+
+
+def _final_text(content: list) -> str:
+    """The answer, without anything said before the last search, and with links to the sources it cites."""
+    thinking = ("thinking", "redacted_thinking")
+    last_tool = max((i for i, b in enumerate(content) if b.type not in ("text", *thinking)), default=-1)
+    texts = [b for b in content[last_tool + 1 :] if b.type == "text"]
+    links = [_source_links(b) for b in texts]
+    parts = []
+    for i, block in enumerate(texts):
+        # Several claims in a row from one source share a link after the last of them.
+        following = next((link for link in links[i + 1 :] if link), None)
+        body = block.text.rstrip()
+        parts.append(body + (links[i] if links[i] != following else "") + block.text[len(body) :])
+    return "".join(parts).strip()
+
+
+def _look_up_prices(call, on_step: Callable[[str], None]) -> dict:
+    summary = None
+    try:
+        ticker = TypeAdapter(Ticker).validate_python(call.input["ticker"].removeprefix("^"))
+        on_step(f"Checking {ticker} prices")
+        summary = price_summary(ticker)
+    except ValidationError:
+        pass
+    return {
+        "type": "tool_result",
+        "tool_use_id": call.id,
+        "content": summary or "No prices found for that ticker.",
+        "is_error": summary is None,
+    }
 
 
 def _system() -> str:
@@ -182,41 +270,74 @@ class AnthropicClient:
         name, summary = (draft.name or "").strip(), (draft.summary or "").strip()
         return About(name=name, summary=summary, sources=draft.sources) if name and summary else None
 
-    def answer_follow_up(self, ticker: str, level: Level, report: str, turns: list[Turn], question: str) -> str:
-        # Grounded in the report only (no web search) so it answers synchronously within CloudFront's 30s timeout.
+    def answer(
+        self,
+        level: Level,
+        context: str | None,
+        turns: list[Turn],
+        question: str,
+        on_step: Callable[[str], None],
+    ) -> str:
+        """Answers in markdown. `context` is the report the chat is about, if it's about one."""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         messages: list[dict] = []
-        for i, q in enumerate([t.question for t in turns] + [question]):
-            context = f"<explanation ticker=\"{ticker}\">\n{report}\n</explanation>\n\n" if i == 0 else ""
-            messages.append({"role": "user", "content": f"{context}Question: {q}"})
-            if i < len(turns):
-                messages.append({"role": "assistant", "content": turns[i].answer})
-        msg = self.client.messages.create(
-            model=MODEL,
-            max_tokens=4000,
-            output_config={"effort": "low"},
-            system=(
-                f"You answer a follow-up question about a stock-move explanation, for {AUDIENCE[level]}. "
-                "Base your answer on the explanation, price table and company description provided; you can't search "
-                "the web, so if they don't cover the question, say so plainly instead of guessing, and don't "
-                "invent numbers or news. "
-                "Reply in one short paragraph of at most 3 sentences, friendly markdown, and briefly define any "
-                "jargon. Never tell anyone to buy or sell, and don't add a not-financial-advice disclaimer."
-            ),
-            messages=messages,
-            cache_control={"type": "ephemeral"},
-        )
+        for turn in turns:
+            messages.append({"role": "user", "content": f"Question: {turn.question}"})
+            messages.append({"role": "assistant", "content": turn.answer})
+        messages.append({"role": "user", "content": f"Today is {today}.\n\nQuestion: {question}"})
+        if context:
+            messages[0]["content"] = f"<explanation>\n{context}\n</explanation>\n\n{messages[0]['content']}"
+
+        in_tok = out_tok = searches = 0
+        for _ in range(MAX_CHAT_REQUESTS):
+            with self.client.messages.stream(
+                model=MODEL,
+                max_tokens=8000,
+                output_config={"effort": "low"},
+                system=_chat_system(level, context is not None),
+                tools=CHAT_TOOLS,
+                messages=messages,
+                cache_control={"type": "ephemeral"},
+            ) as stream:
+                for event in stream:
+                    if (
+                        event.type == "content_block_stop"
+                        and event.content_block.type == "server_tool_use"
+                        and event.content_block.name == "web_search"
+                    ):
+                        on_step(f"Searching: {event.content_block.input['query']}")
+                response = stream.get_final_message()
+            in_tok += sum(
+                getattr(response.usage, name, 0) or 0
+                for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            )
+            out_tok += response.usage.output_tokens
+            searches += getattr(getattr(response.usage, "server_tool_use", None), "web_search_requests", 0) or 0
+            if response.stop_reason not in ("pause_turn", "tool_use"):
+                break
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason == "tool_use":
+                calls = [b for b in response.content if b.type == "tool_use"]
+                messages.append({"role": "user", "content": [_look_up_prices(call, on_step) for call in calls]})
+        else:
+            raise RuntimeError("The answer took too many steps")
+
         logger.info(
-            "follow-up answered",
+            "question answered",
             extra={
-                "ticker": ticker,
+                "about_report": context is not None,
                 "model": MODEL,
-                "input_tokens": msg.usage.input_tokens,
-                "output_tokens": msg.usage.output_tokens,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "web_search_requests": searches,
             },
         )
-        if msg.stop_reason == "refusal":
+        if response.stop_reason == "refusal":
             return "Sorry, I can't help with that question."
-        return "".join(b.text for b in msg.content if b.type == "text")
+        text = _final_text(response.content)
+        if not text:
+            raise RuntimeError(f"Claude finished without an answer (stop_reason: {response.stop_reason})")
+        return text
 
     def simplify(self, explanation: Explanation, level: Level) -> Explanation:
         # No search: rewrite the researched explanation for a simpler audience, same JSON shape.

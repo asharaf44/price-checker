@@ -89,3 +89,13 @@ def recent_moves(prices: list[Price]) -> tuple[str, float, list[tuple[str, float
         f"Total over these {len(days)} trading days: {total:+.2f}%."
     )
     return table, total, days
+
+
+def price_summary(ticker: str) -> str | None:
+    """The last 5 trading days and the past month, in words, or None if there are no prices."""
+    prices = fetch_prices(ticker)
+    if len(prices) < 2:
+        return None
+    first, last = prices[0], prices[-1]
+    month = (last.close / first.close - 1) * 100
+    return f"{recent_moves(prices)[0]}\nSince {first.date} (close {first.close}): {month:+.2f}%."

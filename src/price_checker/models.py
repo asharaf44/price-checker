@@ -100,6 +100,13 @@ class WorkerEvent(BaseModel):
     force: bool = False
 
 
+class QuestionEvent(BaseModel):
+    """Tells the worker to answer the question waiting in a chat."""
+
+    path: str
+    level: Level
+
+
 class SubmitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")  # keeps it distinct from FeedbackRequest on the shared POST /api
     ticker: Query
@@ -117,14 +124,17 @@ class SubmitResponse(BaseModel):
     path: str
 
 
-class FollowUpRequest(BaseModel):
-    path: Annotated[str, StringConstraints(pattern=r"^/reports/[A-Za-z0-9.]+__[0-9a-f]+\.json$")]
+class QuestionRequest(BaseModel):
+    # A report, or a chat that isn't about one. The client makes up the id for a new chat.
+    path: Annotated[
+        str, StringConstraints(pattern=r"^/reports/([A-Za-z0-9.]+__[0-9a-f]+|chats/[0-9a-f]{32})\.json$")
+    ]
     question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     level: Level = Level.PRO
 
 
-class FollowUpResponse(BaseModel):
-    answer: str
+class QuestionResponse(BaseModel):
+    path: str = Field(description="The chat's file, where the answer will appear")
 
 
 class QuoteRequest(BaseModel):
@@ -142,8 +152,24 @@ class Turn(BaseModel):
     answer: str
 
 
+class Asking(BaseModel):
+    """A question without an answer yet, or whose answer failed."""
+
+    question: str
+    askedAt: int
+    progress: list[str] = []
+    error: str | None = None
+
+
 class Chat(BaseModel):
     turns: list[Turn] = []
+    asking: Asking | None = None
+
+
+class ChatItem(BaseModel):
+    path: str
+    title: str
+    date: str
 
 
 class PinsRequest(BaseModel):
@@ -153,3 +179,4 @@ class PinsRequest(BaseModel):
 class HistoryResponse(BaseModel):
     reports: list[HistoryItem]
     pins: list[str]
+    chats: list[ChatItem] = []
